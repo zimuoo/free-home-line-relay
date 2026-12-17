@@ -1,0 +1,1 @@
+{"_comment":"每个 URnetwork 账号一个 creds 文件（creds.json / creds2.json / ...），权限 600。值由操作者本人填入，不要把真实值写进聊天或技能包。","api_key":"URnetwork API key（或用 urn_key 键名，脚本两种都认）","network_name":"账号名，如 account-1","wallet_seed":"仅钱包注册账号需要；种子只存此文件，绝不外泄","winner":"当前钉死的 provider id（绑定后由脚本回填）"}

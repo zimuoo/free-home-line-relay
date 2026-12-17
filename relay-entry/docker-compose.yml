@@ -1,0 +1,8 @@
+services:
+  relay-entry:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      - CONFIG_URL=${CONFIG_URL}
+      - CONFIG_TOKEN=${CONFIG_TOKEN}

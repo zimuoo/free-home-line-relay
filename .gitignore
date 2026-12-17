@@ -1,0 +1,21 @@
+# credentials — never commit
+scripts/creds*.json
+!scripts/creds-template.json
+*.pem
+*.key
+
+# runtime outputs
+scripts/out/
+scripts/*-results.json
+scripts/health-state*.json
+scripts/*.log
+__pycache__/
+
+# node
+node_modules/
+
+# local screening state & scratch
+scripts/candidates.json
+scripts/screen-log.jsonl
+bin/
+local/
