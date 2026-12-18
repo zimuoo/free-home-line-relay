@@ -97,7 +97,15 @@ const WARM_POOL_SIZE = Math.max(0, envNum(process.env.WARM_POOL_SIZE, 2));
 const WARM_MAX_AGE_MS = envNum(process.env.WARM_MAX_AGE_MS, 60 * 1000);
 const STARTED_AT = Date.now();
 
-let LINES = {}; // path -> {uuidBuf, ur_host, ur_port}
+let LINES = {}; // path -> [{uuidBuf, ur_host, ur_port, id, provider?, auto?}]
+const AUTO_PROBE_MS = envNum(process.env.AUTO_PROBE_MS, 60 * 1000);
+const AUTO_PROBE_TIMEOUT_MS = envNum(process.env.AUTO_PROBE_TIMEOUT_MS, 12000);
+const AUTO_SLOW_MS = envNum(process.env.AUTO_SLOW_MS, 2500);
+const AUTO_SCREEN_INTERVAL_MS = envNum(process.env.AUTO_SCREEN_INTERVAL_MS, 6 * 60 * 60 * 1000);
+const AUTO_SCREEN_MAX_CANDIDATES = Math.max(1, envNum(process.env.AUTO_SCREEN_MAX_CANDIDATES, 3));
+const UR_KEY = process.env.UR_KEY || '';
+const AUTO_SCREEN = UR_KEY ? (envNum(process.env.AUTO_SCREEN, 1) !== 0) : false;
+const US_CITIES = (process.env.US_CITIES || 'Atlanta,Dallas,Houston,Seattle,Chicago,Phoenix,Miami,Denver').split(',').map((s) => s.trim()).filter(Boolean);
 
 function uuidBytes(u) {
   const hex = String(u).replace(/-/g, '');
@@ -111,11 +119,14 @@ function linesFromConfig(cfg) {
   for (const [id, l] of Object.entries(cfg.lines || {})) {
     const ub = uuidBytes(l.uuid);
     if (ub && l.path && l.ur_host && l.ur_port) {
-      next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
+      if (!next[l.path]) next[l.path] = [];
+      next[l.path].push({ uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id, path: l.path, provider: l.provider || null, auto: false });
     }
   }
   return next;
 }
+function allLines() { return Object.values(LINES).flat(); }
+function anchorOf(pool) { return pool && pool.length ? pool[0] : null; }
 
 // Optional inline config via CONFIG_JSON (keeps credentials in the PaaS env
 // instead of a public URL). Applied like a fetched config and refreshed from
@@ -335,8 +346,9 @@ wss.on('close', () => clearInterval(heartbeat));
 server.on('upgrade', (req, socket, head) => {
   let pathname;
   try { pathname = new URL(req.url, 'http://x').pathname; } catch { socket.destroy(); return; }
-  if (!LINES[pathname]) { socket.destroy(); return; }
-  req._line = LINES[pathname];
+  const pool = pathname === '/ws-auto' ? allLines() : LINES[pathname];
+  if (!pool || !pool.length) { socket.destroy(); return; }
+  req._pool = pool;
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 });
 
@@ -361,7 +373,7 @@ function warmRefill(line) {
   while (pool.length < WARM_POOL_SIZE) {
     const entry = { sock: null, bornAt: Date.now() };
     pool.push(entry); // reserve the slot before connecting
-    const sock = tls.connect({ host: line.ur_host, port: line.ur_port, servername: line.ur_host, autoSelectFamily: true }, () => {
+    const sock = tls.connect({ host: line.ur_host, port: line.ur_port, servername: require("net").isIP(line.ur_host) ? undefined : line.ur_host, autoSelectFamily: true }, () => {
       entry.sock = sock;
       entry.bornAt = Date.now();
     });
@@ -402,14 +414,15 @@ function warmAcquire(line) {
 // Drop pools whose line vanished or rotated, refill the rest.
 function warmSyncPools() {
   if (!WARM_POOL) return;
-  const live = new Set(Object.values(LINES).map(warmKey));
+  const lines = allLines();
+  const live = new Set(lines.map(warmKey));
   for (const [key, pool] of warmPools) {
     if (!live.has(key)) {
       for (const e of pool) if (e.sock) e.sock.destroy();
       warmPools.delete(key);
     }
   }
-  for (const line of Object.values(LINES)) warmRefill(line);
+  for (const line of lines) warmRefill(line);
 }
 const warmSweeper = setInterval(warmSyncPools, 20000);
 if (warmSweeper.unref) warmSweeper.unref();
@@ -448,7 +461,7 @@ function dialAttempt(line, host, port, cb) {
   if (sock) {
     sendConnect();
   } else {
-    sock = tls.connect({ host: line.ur_host, port: line.ur_port, servername: line.ur_host, autoSelectFamily: true }, sendConnect);
+    sock = tls.connect({ host: line.ur_host, port: line.ur_port, servername: require("net").isIP(line.ur_host) ? undefined : line.ur_host, autoSelectFamily: true }, sendConnect);
   }
   let resp = Buffer.alloc(0);
   sock.on('data', (d) => {
@@ -538,10 +551,123 @@ function dialViaProxy(line, host, port, cb, isProbe) {
   launch();
 }
 
+// --- line health, fastest-line selection & in-connection failover --------
+const lineHealth = new Map(); // line.id -> {ok, ms, samples, fails, lastOkAt, lastProbeAt}
+function healthOf(line) {
+  let h = lineHealth.get(line.id);
+  if (!h) { h = { ok: true, ms: 0, samples: 0, fails: 0, lastOkAt: 0, lastProbeAt: 0 }; lineHealth.set(line.id, h); }
+  return h;
+}
+function recordProbe(line, ok, ms) {
+  const h = healthOf(line);
+  h.lastProbeAt = Date.now();
+  if (ok) {
+    h.ok = true; h.samples += 1;
+    h.ms = h.samples === 1 ? ms : Math.round(h.ms * 0.6 + ms * 0.4);
+    h.lastOkAt = h.lastProbeAt; h.fails = 0;
+  } else {
+    h.fails = Math.min(99, h.fails + 1);
+    if (h.samples === 0 || h.fails >= 2) h.ok = false;
+  }
+}
+function markDialResult(line, ok, kind) {
+  const h = healthOf(line);
+  if (ok) { h.fails = 0; h.ok = true; return; }
+  if (kind === 'refused') return; // edge reachable, target-side refusal
+  h.fails = Math.min(99, h.fails + 1);
+  if (h.fails >= 2) h.ok = false;
+}
+function orderLines(pool) {
+  return [...pool].sort((a, b) => {
+    const ha = healthOf(a), hb = healthOf(b);
+    if (ha.ok !== hb.ok) return ha.ok ? -1 : 1;
+    const ma = ha.samples ? ha.ms : 1e9;
+    const mb = hb.samples ? hb.ms : 1e9;
+    if (ma !== mb) return ma - mb;
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  });
+}
+// Try the best line first; on a hard failure fall through to the next
+// healthy line within the same client connection.
+function dialWithFallback(cands, host, port, cb) {
+  if (!cands.length) { cb(Object.assign(new Error('no line'), { kind: 'error' })); return; }
+  let i = 0, lastErr = null;
+  const next = () => {
+    if (i >= cands.length) { cb(lastErr); return; }
+    const line = cands[i++];
+    dialViaProxy(line, host, port, (err, sock, rest) => {
+      if (!err) { markDialResult(line, true); cb(null, sock, rest, line); return; }
+      lastErr = err;
+      markDialResult(line, false, err && err.kind);
+      next();
+    });
+  };
+  next();
+}
+// Lightweight latency probe: TLS to the UR edge -> CONNECT gstatic:80 ->
+// GET /generate_204. Measures the real dial path without touching the
+// self-heal watchdog. Resolves (ok, elapsedMs).
+function probeLine(line, cb) {
+  const t0 = Date.now();
+  let done = false, state = 0, buf = Buffer.alloc(0);
+  const sock = tls.connect({ host: line.ur_host, port: line.ur_port, servername: require("net").isIP(line.ur_host) ? undefined : line.ur_host, autoSelectFamily: true }, () => {
+    sock.write('CONNECT www.gstatic.com:80 HTTP/1.1\r\nHost: www.gstatic.com:80\r\nProxy-Connection: keep-alive\r\n\r\n');
+  });
+  const finish = (ok) => {
+    if (done) return; done = true; clearTimeout(timer);
+    try { sock.destroy(); } catch {}
+    cb(ok, Date.now() - t0);
+  };
+  const timer = setTimeout(() => finish(false), AUTO_PROBE_TIMEOUT_MS);
+  sock.on('data', (d) => {
+    if (done) return;
+    buf = Buffer.concat([buf, d]);
+    if (state === 0) {
+      const idx = buf.indexOf('\r\n\r\n');
+      if (idx < 0) return;
+      const head = buf.subarray(0, idx).toString('latin1');
+      if (!/^HTTP\/1\.[01] 200/.test(head)) return finish(false);
+      state = 1; buf = buf.subarray(idx + 4);
+      sock.write('GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n');
+    }
+    if (state === 1 && /HTTP\/1\.[01] 204/.test(buf.toString('latin1'))) finish(true);
+  });
+  sock.on('error', () => finish(false));
+  sock.on('close', () => finish(false));
+}
+const lastBestByPath = new Map();
+function reportBest() {
+  for (const [p, pool] of Object.entries(LINES)) {
+    if (!pool || !pool.length) continue;
+    const best = orderLines(pool)[0];
+    const h = healthOf(best);
+    const label = best.id + (h.samples ? ` ${h.ms}ms` : '') + (h.ok ? '' : ' (unhealthy)');
+    const prev = lastBestByPath.get(p);
+    if (prev !== label) {
+      lastBestByPath.set(p, label);
+      if (prev) console.log(`auto: best ${p} -> ${label}`);
+    }
+  }
+}
+const healthProbeInFlight = new Set();
+function healthProbeOnce() {
+  for (const line of allLines()) {
+    const key = warmKey(line);
+    if (healthProbeInFlight.has(key)) continue;
+    healthProbeInFlight.add(key);
+    probeLine(line, (ok, ms) => {
+      healthProbeInFlight.delete(key);
+      recordProbe(line, ok, ms);
+      if (!ok) console.log(`auto probe fail ${line.id} ${ms}ms`);
+      reportBest();
+    });
+  }
+}
+
 wss.on('connection', (ws, req) => {
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
-  const line = req._line;
+  const pool = req._pool || [];
   let buf = Buffer.alloc(0);
   let remote = null;
   let headerDone = false;
@@ -576,7 +702,9 @@ wss.on('connection', (ws, req) => {
     if (buf.length > 65536) return fail(); // header never completes: drop
     if (buf.length < 18) return;
     if (buf[0] !== 0) return fail();
-    if (!buf.subarray(1, 17).equals(line.uuidBuf)) return fail();
+    const matched = pool.filter((l) => buf.subarray(1, 17).equals(l.uuidBuf));
+    if (!matched.length) return fail();
+    req._matched = matched;
     const addonLen = buf[17];
     const base = 18 + addonLen;
     if (buf.length < base + 4) return;
@@ -605,13 +733,14 @@ wss.on('connection', (ws, req) => {
 
     headerDone = true;
     const rest = buf.subarray(headerEnd);
-    console.log('vless conn', line.id, '->', host + ':' + port);
-    dialViaProxy(line, host, port, (err, sock, proxyRest) => {
+    const candidates = orderLines(req._matched || matched);
+    console.log('vless conn', candidates.map((l) => l.id).join(','), '->', host + ':' + port, 'best=' + candidates[0].id);
+    dialWithFallback(candidates, host, port, (err, sock, proxyRest, usedLine) => {
       if (err) {
-        console.log('dial fail', line.id, host + ':' + port, err && err.kind, err && err.message);
+        console.log('dial fail', candidates[0].id, host + ':' + port, err && err.kind, err && err.message);
         return fail();
       }
-      console.log('dial ok', line.id);
+      console.log('dial ok', usedLine.id);
       bytesUp = 0; bytesDown = 0; tOpen = Date.now(); loggedHost = host + ':' + port;
       remote = sock;
       remote.setTimeout(0);
@@ -657,7 +786,7 @@ wss.on('connection', (ws, req) => {
 const probeInFlight = new Set();
 function selfProbeOnce() {
   if (selfHealExiting || SELFPROBE_MS === 0) return;
-  const lines = Object.values(LINES);
+  const lines = allLines();
   if (!lines.length) return;
   const sep = SELFPROBE_TARGET.lastIndexOf(':');
   const host = SELFPROBE_TARGET.slice(0, sep);
@@ -687,6 +816,273 @@ if (SELFPROBE_MS > 0) {
   // First probe shortly after boot so the window starts filling
   // before the uptime gate opens.
   setTimeout(selfProbeOnce, Math.min(SELFPROBE_MS, 5000));
+}
+
+// --- UR network auto-sync / auto-screen --------------------------------
+// Free UR accounts allow only ONE active proxy at a time. With UR_KEY set,
+// this relay (a) discovers the account's currently active proxy at boot and
+// maps it into the line pool, and (b) re-screens fresh US providers when the
+// pool is dead/slow (or on a long interval), switching to the fastest clean
+// residential exit and keeping the client's existing VLESS link working.
+const urState = { running: false, lastCreateAt: 0, lastScreenAt: Date.now(), usedProviders: new Set() };
+
+async function urApi(path, body, method) {
+  const res = await fetch('https://api.bringyour.com' + path, {
+    method: method || (body ? 'POST' : 'GET'),
+    headers: { 'Authorization': 'Bearer ' + UR_KEY, 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(30000),
+  });
+  const text = await res.text();
+  try { return JSON.parse(text); } catch { return { error: { message: 'non-json ' + res.status } }; }
+}
+function hostPortFromPcr(pcr) {
+  if (pcr && pcr.https_proxy_url) {
+    try {
+      const u = new URL(pcr.https_proxy_url);
+      if (u.hostname) return { host: u.hostname, port: Number(u.port) || pcr.https_proxy_port || 7149 };
+    } catch {}
+  }
+  return null;
+}
+function activeAnchor() {
+  return anchorOf(LINES['/ws-us']) || allLines()[0] || null;
+}
+async function syncActiveProxies() {
+  if (!UR_KEY) return;
+  try {
+    const r = await urApi('/network/proxies', null, 'GET');
+    const clients = r.clients || r.proxies || [];
+    const anchor = activeAnchor();
+    if (!anchor) return;
+    for (const c of clients) {
+      const pc = c.proxy_client || {};
+      const hp = hostPortFromPcr(pc);
+      if (!hp) continue;
+      const id = 'ur-' + String(c.client_id || pc.proxy_id || '').slice(0, 8);
+      const pool = LINES[anchor.path] || [];
+      if (pool.some((l) => l.ur_host === hp.host && l.ur_port === hp.port)) continue;
+      const line = { uuidBuf: anchor.uuidBuf, ur_host: hp.host, ur_port: hp.port, id, path: anchor.path, provider: null, auto: true };
+      LINES[anchor.path] = pool.filter((l) => !l.auto).concat([line]);
+      console.log('auto: synced active proxy', id, hp.host + ':' + hp.port);
+      try { warmSyncPools(); } catch {}
+    }
+  } catch (e) {
+    console.log('auto: sync fail', e.message);
+  }
+}
+function proxyHttpGet(proxyHost, proxyPort, targetHost, targetPort, reqPath, timeoutMs) {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    let done = false, state = 0, buf = Buffer.alloc(0);
+    const sock = tls.connect({ host: proxyHost, port: proxyPort, servername: require('net').isIP(proxyHost) ? undefined : proxyHost, autoSelectFamily: true }, () => {
+      sock.write(`CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\nProxy-Connection: keep-alive\r\n\r\n`);
+    });
+    const finish = (status, body) => {
+      if (done) return; done = true; clearTimeout(timer);
+      try { sock.destroy(); } catch {}
+      resolve({ ok: status >= 200 && status < 400, status, body: body || '', ms: Date.now() - t0 });
+    };
+    const timer = setTimeout(() => finish(0, ''), timeoutMs || 12000);
+    sock.on('data', (d) => {
+      if (done) return;
+      buf = Buffer.concat([buf, d]);
+      if (state === 0) {
+        const idx = buf.indexOf('\r\n\r\n');
+        if (idx < 0) return;
+        const head = buf.subarray(0, idx).toString('latin1');
+        if (!/^HTTP\/1\.[01] 200/.test(head)) return finish(0, '');
+        state = 1; buf = buf.subarray(idx + 4);
+        sock.write(`GET ${reqPath} HTTP/1.1\r\nHost: ${targetHost}\r\nConnection: close\r\nUser-Agent: curl/8\r\n\r\n`);
+      }
+      if (state === 1) {
+        const idx = buf.indexOf('\r\n\r\n');
+        if (idx < 0) return;
+        const head = buf.subarray(0, idx).toString('latin1');
+        const m = /^HTTP\/1\.[01] (\d{3})/.exec(head);
+        if (!m) return;
+        const code = Number(m[1]);
+        const body = buf.subarray(idx + 4).toString('utf8');
+        if (code === 204) return finish(code, '');
+        if (reqPath.startsWith('/json')) { if (body.includes('}')) return finish(code, body); }
+        else if (body.length > 0) return finish(code, body);
+      }
+    });
+    sock.on('error', () => finish(0, ''));
+    sock.on('close', () => { if (!done) finish(state === 1 ? 200 : 0, buf.toString('utf8')); });
+  });
+}
+async function testCandidatePcr(pcr) {
+  const hp = hostPortFromPcr(pcr);
+  if (!hp) return null;
+  const ipRes = await proxyHttpGet(hp.host, hp.port, 'ip-api.com', 80, '/json/?fields=status,countryCode,city,isp,query,proxy,hosting,mobile', 15000);
+  if (!ipRes.ok) return null;
+  let info = null;
+  try { info = JSON.parse(ipRes.body); } catch {}
+  if (!info || info.status !== 'success' || info.countryCode !== 'US') return null;
+  if (info.hosting === true) return null; // ip-api's 'proxy' flag is noisy; hosting/geo is the gate
+  const times = [];
+  for (let i = 0; i < 2; i++) {
+    const pr = await proxyHttpGet(hp.host, hp.port, 'www.gstatic.com', 80, '/generate_204', 10000);
+    if (!pr.ok || pr.status !== 204) return null;
+    times.push(pr.ms);
+  }
+  times.sort((a, b) => a - b);
+  return { ip: info.query, city: info.city || '', isp: info.isp || '', ms: times[0], host: hp.host, port: hp.port };
+}
+async function enumerateProviders(limit) {
+  const out = [], seen = new Set();
+  for (const city of US_CITIES) {
+    let r;
+    try { r = await urApi('/network/find-provider-locations', { query: city }); } catch { continue; }
+    const locs = (r.locations || [])
+      .filter((l) => l.location_type === 'city' && l.name === city && (l.provider_count || 0) > 0)
+      .sort((a, b) => (b.provider_count || 0) - (a.provider_count || 0));
+    if (!locs.length) continue;
+    const r2 = await urApi('/network/find-providers2', { specs: [{ location_id: locs[0].location_id }], count: 10, rank_mode: 'quality' });
+    for (const p of (r2.providers || [])) {
+      if (!p.client_id || seen.has(p.client_id)) continue;
+      seen.add(p.client_id);
+      out.push({ client_id: p.client_id, city, tier: p.tier || 99, est_bps: p.estimated_bytes_per_second || 0 });
+    }
+    if (out.length >= limit * 3) break;
+  }
+  out.sort((a, b) => a.tier - b.tier || b.est_bps - a.est_bps);
+  return out;
+}
+async function urCreateProxy(providerId) {
+  const wait = 13500 - (Date.now() - urState.lastCreateAt);
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  urState.lastCreateAt = Date.now();
+  const r = await urApi('/network/auth-client', { proxy_config: { initial_device_state: { location: { connect_location_id: { client_id: providerId } } } } });
+  if (r.error || !r.client_id) return { error: r.error || 'no client' };
+  return { clientId: r.client_id, pcr: r.proxy_config_result || {} };
+}
+async function urRemoveAll() {
+  const r = await urApi('/network/proxies', null, 'GET');
+  let removed = 0;
+  for (const p of (r.clients || r.proxies || [])) {
+    if (p.client_id) { await urApi('/network/remove-client', { client_id: p.client_id }); removed += 1; }
+  }
+  if (removed) await new Promise((res) => setTimeout(res, 1200));
+}
+async function autoScreen(reason) {
+  if (urState.running || !UR_KEY || !AUTO_SCREEN) return;
+  const anchor = activeAnchor();
+  if (!anchor) return;
+  urState.running = true;
+  console.log('auto screen: start reason=' + reason);
+  try {
+    const pool = LINES[anchor.path] || [];
+    const incumbent = orderLines(pool)[0];
+    const incHealth = incumbent ? healthOf(incumbent) : null;
+    const incOk = !!(incHealth && incHealth.ok && incHealth.samples && Date.now() - incHealth.lastProbeAt < AUTO_PROBE_MS * 3);
+    const incMs = incOk ? incHealth.ms : Infinity;
+    const incProvider = incumbent && incumbent.provider;
+    const skip = new Set(pool.map((l) => l.provider).filter(Boolean));
+    for (const p of urState.usedProviders) skip.add(p);
+    const cands = (await enumerateProviders(AUTO_SCREEN_MAX_CANDIDATES * 2))
+      .filter((c) => !skip.has(c.client_id))
+      .slice(0, AUTO_SCREEN_MAX_CANDIDATES);
+    console.log(`auto screen: incumbent=${incumbent ? incumbent.id : 'none'} ok=${incOk} ms=${incOk ? incMs : '-'} candidates=${cands.length}`);
+    let chosen = null;
+    for (const cand of cands) {
+      await urRemoveAll();
+      let cr = await urCreateProxy(cand.client_id);
+      if (cr.error && cr.error.client_limit_exceeded) {
+        await urRemoveAll();
+        cr = await urCreateProxy(cand.client_id);
+      }
+      urState.usedProviders.add(cand.client_id);
+      if (cr.error) {
+        console.log('auto screen: create fail', cand.client_id.slice(0, 8), cand.city, JSON.stringify(cr.error).slice(0, 120));
+        continue;
+      }
+      const tested = await testCandidatePcr(cr.pcr);
+      if (!tested) {
+        console.log('auto screen: reject', cand.client_id.slice(0, 8), cand.city, 'quality/latency');
+        await urApi('/network/remove-client', { client_id: cr.clientId });
+        continue;
+      }
+      console.log(`auto screen: candidate ${cand.city} exit=${tested.ip} ${tested.ms}ms ${tested.isp}`);
+      // switch if incumbent is dead/slow, or candidate is >=20% faster
+      if (!incOk || tested.ms <= incMs * 0.8) { chosen = { cand, cr, tested }; break; }
+      await urApi('/network/remove-client', { client_id: cr.clientId });
+    }
+    if (!chosen && incProvider) {
+      console.log('auto screen: no faster clean candidate, restoring incumbent provider');
+      await urRemoveAll();
+      const cr = await urCreateProxy(incProvider);
+      if (!cr.error) {
+        const tested = await testCandidatePcr(cr.pcr);
+        if (tested) chosen = { cand: { client_id: incProvider, city: 'restore' }, cr, tested };
+      }
+    }
+    if (chosen) {
+      const hp = hostPortFromPcr(chosen.cr.pcr) || { host: chosen.tested.host, port: chosen.tested.port };
+      const id = 'auto-' + String(chosen.cand.client_id).slice(0, 8);
+      const line = { uuidBuf: anchor.uuidBuf, ur_host: hp.host, ur_port: hp.port, id, path: anchor.path, provider: chosen.cand.client_id, auto: true };
+      const now = Date.now();
+      const curPool = LINES[anchor.path] || pool;
+      for (const l of curPool) {
+        const h = healthOf(l);
+        // proxies removed on this account: mark same-edge/stale static lines unhealthy
+        if (l.ur_host === line.ur_host && l.ur_port === line.ur_port) { h.ok = true; h.fails = 0; }
+        else if (l.auto || l.ur_host === (incumbent && incumbent.ur_host)) { h.ok = false; h.fails = 99; }
+      }
+      LINES[anchor.path] = curPool.filter((l) => l.id !== line.id && !(l.auto && l.ur_host !== hp.host)).concat([line]);
+      const h = healthOf(line);
+      h.ok = true; h.ms = chosen.tested.ms; h.samples = 1; h.fails = 0; h.lastOkAt = now; h.lastProbeAt = now;
+      urState.lastScreenAt = now;
+      lastBestByPath.delete(anchor.path);
+      console.log(`auto screen: switched ${line.id} exit=${chosen.tested.ip} city=${chosen.tested.city} latency=${chosen.tested.ms}ms`);
+      try { warmSyncPools(); } catch {}
+      reportBest();
+    } else {
+      console.log('auto screen: no acceptable candidate');
+    }
+  } catch (e) {
+    console.log('auto screen: error', e.message);
+  } finally {
+    urState.running = false;
+  }
+}
+let autoBadStreak = 0;
+function autoWatch() {
+  if (!UR_KEY || !AUTO_SCREEN || urState.running) return;
+  const lines = allLines();
+  if (!lines.length) return;
+  const fresh = lines.filter((l) => { const h = healthOf(l); return h.samples > 0 && Date.now() - h.lastProbeAt < AUTO_PROBE_MS * 3 + 10000; });
+  const healthy = fresh.filter((l) => healthOf(l).ok);
+  const best = healthy.length ? orderLines(healthy)[0] : null;
+  const bad = !best || healthOf(best).ms > AUTO_SLOW_MS;
+  if (bad) autoBadStreak += 1; else autoBadStreak = 0;
+  if (autoBadStreak >= 2) {
+    autoBadStreak = 0;
+    console.log('auto screen: degraded detected', best ? `best=${best.id} ${healthOf(best).ms}ms` : 'no healthy line');
+    autoScreen('degraded');
+    return;
+  }
+  if (AUTO_SCREEN_INTERVAL_MS > 0 && Date.now() - urState.lastScreenAt > AUTO_SCREEN_INTERVAL_MS) {
+    const inc = orderLines(lines).find((l) => l.provider);
+    if (inc) { console.log('auto screen: scheduled check'); autoScreen('scheduled'); }
+    else urState.lastScreenAt = Date.now();
+  }
+}
+if (UR_KEY) {
+  syncActiveProxies();
+  const syncTimer = setInterval(syncActiveProxies, 5 * 60 * 1000);
+  if (syncTimer.unref) syncTimer.unref();
+}
+if (AUTO_PROBE_MS > 0) {
+  const hpTimer = setInterval(healthProbeOnce, AUTO_PROBE_MS);
+  if (hpTimer.unref) hpTimer.unref();
+  setTimeout(healthProbeOnce, 4000);
+  const awStart = setTimeout(() => {
+    autoWatch();
+    const awTimer = setInterval(autoWatch, AUTO_PROBE_MS);
+    if (awTimer.unref) awTimer.unref();
+  }, 12000);
 }
 
 server.listen(PORT, '0.0.0.0', () => console.log('listening on', PORT));
