@@ -105,6 +105,40 @@ function uuidBytes(u) {
   return Buffer.from(hex, 'hex');
 }
 
+// Build the path -> line map from a parsed config document.
+function linesFromConfig(cfg) {
+  const next = {};
+  for (const [id, l] of Object.entries(cfg.lines || {})) {
+    const ub = uuidBytes(l.uuid);
+    if (ub && l.path && l.ur_host && l.ur_port) {
+      next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
+    }
+  }
+  return next;
+}
+
+// Optional inline config via CONFIG_JSON (keeps credentials in the PaaS env
+// instead of a public URL). Applied like a fetched config and refreshed from
+// the same variable every 5 minutes.
+function loadInlineConfig() {
+  const raw = process.env.CONFIG_JSON || '';
+  if (!raw) return;
+  try {
+    const next = linesFromConfig(JSON.parse(raw));
+    if (Object.keys(next).length) {
+      LINES = next;
+      fetchFailures = 0;
+      console.log('inline config loaded:', Object.keys(next).join(','));
+      // Defer: warm pools depend on helpers declared later in this module.
+      setTimeout(() => { try { warmSyncPools(); } catch (e) { console.error('warm sync skipped:', e.message); } }, 0);
+    } else {
+      console.error('inline config has no usable lines');
+    }
+  } catch (e) {
+    console.error('inline config parse error:', e.message);
+  }
+}
+
 // --- self-heal watchdog -------------------------------------------------
 // === DEGRADE-WATCHDOG-BEGIN ===
 // Pure sliding-window degrade detector, clock injected via record(t,...)
@@ -257,13 +291,7 @@ function fetchConfig(url, redirectsLeft) {
       }
       try {
         const cfg = JSON.parse(body);
-        const next = {};
-        for (const [id, l] of Object.entries(cfg.lines || {})) {
-          const ub = uuidBytes(l.uuid);
-          if (ub && l.path && l.ur_host && l.ur_port) {
-            next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
-          }
-        }
+        const next = linesFromConfig(cfg);
         if (Object.keys(next).length) {
           settled = true;
           LINES = next;
@@ -282,7 +310,9 @@ function fetchConfig(url, redirectsLeft) {
   req.setTimeout(15000, () => { req.destroy(); fail('request timeout'); });
   req.on('error', (e) => fail(`network error: ${e.message}`));
 }
+loadInlineConfig();
 fetchConfig();
+if (process.env.CONFIG_JSON) setInterval(loadInlineConfig, 5 * 60 * 1000);
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
