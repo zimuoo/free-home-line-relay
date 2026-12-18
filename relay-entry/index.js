@@ -92,6 +92,8 @@ const DEGRADE_SLOW_SHARE = envNum(process.env.DEGRADE_SLOW_SHARE, 0.75);
 const DIAL_RACE = envNum(process.env.DIAL_RACE, 1) !== 0;
 const DIAL_RACE_MAX = Math.max(1, envNum(process.env.DIAL_RACE_MAX, 3));
 const DIAL_HEDGE_MS = envNum(process.env.DIAL_HEDGE_MS, 500);
+const DIAL_BUDGET_MS = envNum(process.env.DIAL_BUDGET_MS, 20000);
+const DIAL_MAX_ATTEMPTS = Math.max(1, envNum(process.env.DIAL_MAX_ATTEMPTS, 6));
 const WARM_POOL = envNum(process.env.WARM_POOL, 1) !== 0;
 const WARM_POOL_SIZE = Math.max(0, envNum(process.env.WARM_POOL_SIZE, 2));
 const WARM_MAX_AGE_MS = envNum(process.env.WARM_MAX_AGE_MS, 60 * 1000);
@@ -101,7 +103,7 @@ let LINES = {}; // path -> [{uuidBuf, ur_host, ur_port, id, provider?, auto?}]
 const AUTO_PROBE_MS = envNum(process.env.AUTO_PROBE_MS, 60 * 1000);
 const AUTO_PROBE_TIMEOUT_MS = envNum(process.env.AUTO_PROBE_TIMEOUT_MS, 12000);
 const AUTO_SLOW_MS = envNum(process.env.AUTO_SLOW_MS, 2500);
-const AUTO_SCREEN_INTERVAL_MS = envNum(process.env.AUTO_SCREEN_INTERVAL_MS, 6 * 60 * 60 * 1000);
+const AUTO_SCREEN_INTERVAL_MS = envNum(process.env.AUTO_SCREEN_INTERVAL_MS, 0);
 const AUTO_SCREEN_MAX_CANDIDATES = Math.max(1, envNum(process.env.AUTO_SCREEN_MAX_CANDIDATES, 3));
 const UR_KEY = process.env.UR_KEY || '';
 const AUTO_SCREEN = UR_KEY ? (envNum(process.env.AUTO_SCREEN, 1) !== 0) : false;
@@ -513,7 +515,7 @@ const lastRealDialAt = new Map(); // line.id -> ms, real (non-probe) dials only
 
 function dialViaProxy(line, host, port, cb, isProbe) {
   const dialT0 = Date.now();
-  const maxAttempts = DIAL_RACE ? DIAL_RACE_MAX : 1;
+  const maxAttempts = DIAL_RACE ? DIAL_MAX_ATTEMPTS : 1;
   const attempts = [];
   let launched = 0;
   let settled = 0;
@@ -538,6 +540,12 @@ function dialViaProxy(line, host, port, cb, isProbe) {
     cb(err);
   };
 
+  const failNow = () => {
+    const e = new Error(reachable ? 'proxy refused' : 'proxy dial failed');
+    e.kind = reachable ? 'refused' : lastKind;
+    finishAll(e);
+  };
+
   const launch = () => {
     if (finished || launched >= maxAttempts) return;
     launched += 1;
@@ -547,21 +555,19 @@ function dialViaProxy(line, host, port, cb, isProbe) {
       if (!err) { finishAll(null, sock, rest); return; }
       if (err.kind === 'refused') reachable = true;
       else lastKind = err.kind || 'error';
-      if (settled >= maxAttempts) {
-        const e = new Error(reachable ? 'proxy refused' : 'proxy dial failed');
-        e.kind = reachable ? 'refused' : lastKind;
-        finishAll(e);
-      } else if (launched < maxAttempts) {
-        // A failed attempt frees its slot immediately; the stagger
-        // only paces attempts while earlier ones are still pending.
+      // The UR edge answers 504 when the residential exit cannot open the
+      // tunnel right now. That is transient, so keep retrying with fresh
+      // attempts until the dial budget runs out instead of giving up after
+      // three slow rounds.
+      const withinBudget = Date.now() - dialT0 < DIAL_BUDGET_MS;
+      if (launched < maxAttempts && withinBudget) {
         if (hedgeTimer) clearTimeout(hedgeTimer);
-        launch();
+        hedgeTimer = setTimeout(() => { hedgeTimer = null; launch(); }, DIAL_HEDGE_MS);
+      } else if (settled >= launched) {
+        failNow();
       }
     });
     attempts.push(attempt);
-    if (launched < maxAttempts) {
-      hedgeTimer = setTimeout(launch, DIAL_HEDGE_MS);
-    }
   };
   launch();
 }
@@ -878,7 +884,11 @@ async function syncActiveProxies() {
       const pool = LINES[anchor.path] || [];
       if (pool.some((l) => l.ur_host === hp.host && l.ur_port === hp.port)) continue;
       const line = { uuidBuf: anchor.uuidBuf, ur_host: hp.host, ur_port: hp.port, id, path: anchor.path, provider: null, auto: true };
-      LINES[anchor.path] = pool.filter((l) => !l.auto).concat([line]);
+      // A free account has exactly one active exit: drop config lines that
+      // point at other (already removed) edges so we never waste dials or
+      // health probes on them.
+      const kept = pool.filter((l) => l.auto || l.ur_host === hp.host);
+      LINES[anchor.path] = kept.concat([line]);
       console.log('auto: synced active proxy', id, hp.host + ':' + hp.port);
       try { warmSyncPools(); } catch {}
     }
@@ -995,12 +1005,12 @@ async function autoScreen(reason) {
     const incMs = incOk ? incHealth.ms : Infinity;
     const incProvider = incumbent && incumbent.provider;
     const skip = new Set(pool.map((l) => l.provider).filter(Boolean));
-    for (const p of urState.usedProviders) skip.add(p);
     const cands = (await enumerateProviders(AUTO_SCREEN_MAX_CANDIDATES * 2))
       .filter((c) => !skip.has(c.client_id))
       .slice(0, AUTO_SCREEN_MAX_CANDIDATES);
     console.log(`auto screen: incumbent=${incumbent ? incumbent.id : 'none'} ok=${incOk} ms=${incOk ? incMs : '-'} candidates=${cands.length}`);
     let chosen = null;
+    let fallback = null; // best tested candidate that lost to the incumbent
     for (const cand of cands) {
       await urRemoveAll();
       let cr = await urCreateProxy(cand.client_id);
@@ -1022,7 +1032,17 @@ async function autoScreen(reason) {
       console.log(`auto screen: candidate ${cand.city} exit=${tested.ip} ${tested.ms}ms ${tested.isp}`);
       // switch if incumbent is dead/slow, or candidate is >=20% faster
       if (!incOk || tested.ms <= incMs * 0.8) { chosen = { cand, cr, tested }; break; }
+      if (!fallback || tested.ms < fallback.tested.ms) fallback = { cand, tested };
       await urApi('/network/remove-client', { client_id: cr.clientId });
+    }
+    if (!chosen && !incProvider && fallback) {
+      // No incumbent provider recorded (it came from an earlier sync, so it
+      // cannot be recreated) and nothing beat it: at least put the best
+      // tested candidate back instead of leaving the account with no exit.
+      console.log('auto screen: restoring best candidate', fallback.cand.client_id.slice(0, 8), fallback.tested.ms + 'ms');
+      await urRemoveAll();
+      const cr = await urCreateProxy(fallback.cand.client_id);
+      if (!cr.error) chosen = { cand: fallback.cand, cr, tested: fallback.tested };
     }
     if (!chosen && incProvider) {
       console.log('auto screen: no faster clean candidate, restoring incumbent provider');
