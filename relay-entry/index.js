@@ -126,6 +126,21 @@ function linesFromConfig(cfg) {
   return next;
 }
 function allLines() { return Object.values(LINES).flat(); }
+// Swap in a freshly parsed config without losing lines that were added at
+// runtime (UR active-proxy sync / auto-screen results). A plain replace
+// would silently fall back to the stale config entry, which may already
+// have been removed upstream.
+function applyConfig(next) {
+  const merged = {};
+  for (const [p, pool] of Object.entries(next)) merged[p] = pool.slice();
+  for (const [p, pool] of Object.entries(LINES)) {
+    const keep = (pool || []).filter((l) => l.auto);
+    if (!keep.length) continue;
+    if (!merged[p]) merged[p] = keep;
+    else for (const l of keep) if (!merged[p].some((x) => x.ur_host === l.ur_host && x.ur_port === l.ur_port)) merged[p].push(l);
+  }
+  LINES = merged;
+}
 function anchorOf(pool) { return pool && pool.length ? pool[0] : null; }
 
 // Optional inline config via CONFIG_JSON (keeps credentials in the PaaS env
@@ -137,7 +152,7 @@ function loadInlineConfig() {
   try {
     const next = linesFromConfig(JSON.parse(raw));
     if (Object.keys(next).length) {
-      LINES = next;
+      applyConfig(next);
       fetchFailures = 0;
       console.log('inline config loaded:', Object.keys(next).join(','));
       // Defer: warm pools depend on helpers declared later in this module.
@@ -305,7 +320,7 @@ function fetchConfig(url, redirectsLeft) {
         const next = linesFromConfig(cfg);
         if (Object.keys(next).length) {
           settled = true;
-          LINES = next;
+          applyConfig(next);
           fetchFailures = 0;
           console.log('config loaded:', Object.keys(next).join(','));
           warmSyncPools();
