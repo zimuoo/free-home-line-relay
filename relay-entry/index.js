@@ -431,6 +431,15 @@ function dialAttempt(line, host, port, cb) {
     cb(null, sock, rest);
   };
   const fail = (kind, msg) => { const e = new Error(msg); e.kind = kind; finish(e); };
+  // The UR edge speaks IPv4 only: an IPv6 CONNECT target gets HTTP 400 and
+  // stalls the client's happy-eyeballs attempt. Refuse it locally and fast so
+  // the client falls back to the IPv4 address immediately.
+  if (host.includes(':')) {
+    const e = new Error('IPv6 target not supported');
+    e.kind = 'refused';
+    cb(e);
+    return;
+  }
   const sendConnect = () => {
     if (!cancelled && !done) {
       sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: keep-alive\r\n\r\n`);
