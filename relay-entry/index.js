@@ -546,12 +546,23 @@ wss.on('connection', (ws, req) => {
   let remote = null;
   let headerDone = false;
   let resumeTimer = null;
+  let bytesUp = 0, bytesDown = 0, tOpen = 0, loggedHost = '';
 
-  function fail() { try { ws.close(); } catch {} if (remote) remote.destroy(); }
+  function logClose() {
+    if (!tOpen || !loggedHost) return;
+    const ms = Date.now() - tOpen;
+    if (bytesDown === 0 || ms > 3000) {
+      console.log('conn done', loggedHost, 'up=' + bytesUp, 'down=' + bytesDown, ms + 'ms');
+    }
+    tOpen = 0;
+  }
+
+  function fail() { logClose(); try { ws.close(); } catch {} if (remote) remote.destroy(); }
 
   ws.on('message', (data) => {
     const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
     if (headerDone) {
+      bytesUp += chunk.length;
       if (remote && remote.writable) {
         if (!remote.write(chunk) && ws._socket) {
           // Upstream is slower than the client: pause reads until drain.
@@ -596,8 +607,12 @@ wss.on('connection', (ws, req) => {
     const rest = buf.subarray(headerEnd);
     console.log('vless conn', line.id, '->', host + ':' + port);
     dialViaProxy(line, host, port, (err, sock, proxyRest) => {
-      if (err) return fail();
+      if (err) {
+        console.log('dial fail', line.id, host + ':' + port, err && err.kind, err && err.message);
+        return fail();
+      }
       console.log('dial ok', line.id);
+      bytesUp = 0; bytesDown = 0; tOpen = Date.now(); loggedHost = host + ':' + port;
       remote = sock;
       remote.setTimeout(0);
       ws.send(Buffer.from([0, 0]));
@@ -605,6 +620,7 @@ wss.on('connection', (ws, req) => {
       if (rest.length) remote.write(rest);
       remote.on('data', (d) => {
         if (ws.readyState !== ws.OPEN) return;
+        bytesDown += d.length;
         ws.send(d);
         if (ws.bufferedAmount > 1024 * 1024) {
           // Client is slower than upstream: pause until it catches up.
@@ -625,7 +641,7 @@ wss.on('connection', (ws, req) => {
     });
   });
 
-  ws.on('close', () => { if (resumeTimer) clearInterval(resumeTimer); if (remote) remote.destroy(); });
+  ws.on('close', () => { logClose(); if (resumeTimer) clearInterval(resumeTimer); if (remote) remote.destroy(); });
   ws.on('error', fail);
 });
 
