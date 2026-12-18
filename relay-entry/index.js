@@ -95,7 +95,7 @@ const DIAL_HEDGE_MS = envNum(process.env.DIAL_HEDGE_MS, 500);
 const DIAL_BUDGET_MS = envNum(process.env.DIAL_BUDGET_MS, 20000);
 const DIAL_MAX_ATTEMPTS = Math.max(1, envNum(process.env.DIAL_MAX_ATTEMPTS, 6));
 const WARM_POOL = envNum(process.env.WARM_POOL, 1) !== 0;
-const WARM_POOL_SIZE = Math.max(0, envNum(process.env.WARM_POOL_SIZE, 2));
+const WARM_POOL_SIZE = Math.max(0, envNum(process.env.WARM_POOL_SIZE, 4));
 const WARM_MAX_AGE_MS = envNum(process.env.WARM_MAX_AGE_MS, 60 * 1000);
 const STARTED_AT = Date.now();
 
@@ -107,7 +107,7 @@ const AUTO_SCREEN_INTERVAL_MS = envNum(process.env.AUTO_SCREEN_INTERVAL_MS, 0);
 const AUTO_SCREEN_MAX_CANDIDATES = Math.max(1, envNum(process.env.AUTO_SCREEN_MAX_CANDIDATES, 3));
 const UR_KEY = process.env.UR_KEY || '';
 const AUTO_SCREEN = UR_KEY ? (envNum(process.env.AUTO_SCREEN, 1) !== 0) : false;
-const US_CITIES = (process.env.US_CITIES || 'Atlanta,Dallas,Houston,Seattle,Chicago,Phoenix,Miami,Denver').split(',').map((s) => s.trim()).filter(Boolean);
+const US_CITIES = (process.env.US_CITIES || 'Atlanta,Dallas,Houston,Seattle,Chicago,Phoenix,Miami,Denver,Charlotte,Nashville,Columbus,Portland,Las Vegas,Austin,San Antonio,Jacksonville,Indianapolis,Kansas City,Tampa,Orlando,Minneapolis,Cleveland,Pittsburgh,Sacramento').split(',').map((s) => s.trim()).filter(Boolean);
 
 function uuidBytes(u) {
   const hex = String(u).replace(/-/g, '');
@@ -765,6 +765,7 @@ wss.on('connection', (ws, req) => {
       bytesUp = 0; bytesDown = 0; tOpen = Date.now(); loggedHost = host + ':' + port;
       remote = sock;
       remote.setTimeout(0);
+      try { remote.setNoDelay(true); } catch {}
       ws.send(Buffer.from([0, 0]));
       if (proxyRest && proxyRest.length && ws.readyState === ws.OPEN) ws.send(proxyRest);
       if (rest.length) remote.write(rest);
@@ -946,14 +947,18 @@ async function testCandidatePcr(pcr) {
   try { info = JSON.parse(ipRes.body); } catch {}
   if (!info || info.status !== 'success' || info.countryCode !== 'US') return null;
   if (info.hosting === true) return null; // ip-api's 'proxy' flag is noisy; hosting/geo is the gate
+  // Three probes, keep the successes: a single hiccup should not reject a
+  // good exit, but a jittery one (2 of 3 far slower than the best) should.
   const times = [];
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 3; i++) {
     const pr = await proxyHttpGet(hp.host, hp.port, 'www.gstatic.com', 80, '/generate_204', 10000);
-    if (!pr.ok || pr.status !== 204) return null;
-    times.push(pr.ms);
+    if (pr.ok && pr.status === 204) times.push(pr.ms);
   }
-  times.sort((a, b) => a - b);
-  return { ip: info.query, city: info.city || '', isp: info.isp || '', ms: times[0], host: hp.host, port: hp.port };
+  if (times.length < 2) return null;
+  const sorted = [...times].sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)];
+  if (sorted[sorted.length - 1] > Math.max(median * 3, median + 4000)) return null;
+  return { ip: info.query, city: info.city || '', isp: info.isp || '', ms: median, host: hp.host, port: hp.port };
 }
 async function enumerateProviders(limit) {
   const out = [], seen = new Set();
